@@ -7,6 +7,176 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p proj && cd proj
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Molecule3D"
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          EOF
+          mkdir -p app
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.molecule3d'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.molecule3d"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Molecule 3D">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/molecule3d
+          cat > app/src/main/java/com/molecule3d/MainActivity.kt <<'EOF'
+          package com.molecule3d
+
+          import android.app.Activity
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.os.Bundle
+          import android.view.MotionEvent
+          import android.view.ScaleGestureDetector
+          import android.view.View
+          import kotlin.math.cos
+          import kotlin.math.min
+          import kotlin.math.sin
+
+          class MoleculeView(c: Context) : View(c) {
+              data class Atom(val el: String, val x: Float, val y: Float, val z: Float, val color: Int, val r: Float)
+
+              private val atoms = listOf(
+                  Atom("O", 0f, 0f, 0f, Color.RED, 0.66f),
+                  Atom("H", 0.76f, 0.59f, 0f, Color.WHITE, 0.31f),
+                  Atom("H", -0.76f, 0.59f, 0f, Color.WHITE, 0.31f)
+              )
+              private val bonds = listOf(0 to 1, 0 to 2)
+              private var rotX = 0f
+              private var rotY = 0f
+              private var zoom = 1f
+              private var lastX = 0f
+              private var lastY = 0f
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              private val scaleDetector = ScaleGestureDetector(c,
+                  object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                      override fun onScale(d: ScaleGestureDetector): Boolean {
+                          zoom = (zoom * d.scaleFactor).coerceIn(0.3f, 6f)
+                          invalidate()
+                          return true
+                      }
+                  })
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  scaleDetector.onTouchEvent(e)
+                  if (e.pointerCount != 1 || e.actionMasked == MotionEvent.ACTION_DOWN) {
+                      lastX = e.x
+                      lastY = e.y
+                  } else if (!scaleDetector.isInProgress && e.actionMasked == MotionEvent.ACTION_MOVE) {
+                      rotY += (e.x - lastX) * 0.01f
+                      rotX += (e.y - lastY) * 0.01f
+                      lastX = e.x
+                      lastY = e.y
+                      invalidate()
+                  }
+                  return true
+              }
+
+              private fun rot(a: Atom): FloatArray {
+                  val cy = cos(rotY); val sy = sin(rotY)
+                  val cx = cos(rotX); val sx = sin(rotX)
+                  val x1 = a.x * cy + a.z * sy
+                  val z1 = -a.x * sy + a.z * cy
+                  val y1 = a.y * cx - z1 * sx
+                  val z2 = a.y * sx + z1 * cx
+                  return floatArrayOf(x1, y1, z2)
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  canvas.drawColor(Color.BLACK)
+                  val s = min(width, height) / 4f * zoom
+                  val cx = width / 2f
+                  val cy = height / 2f
+                  val p = atoms.map { rot(it) }
+
+                  paint.color = Color.GRAY
+                  paint.strokeWidth = 10f
+                  for ((a, b) in bonds) {
+                      canvas.drawLine(cx + p[a][0] * s, cy + p[a][1] * s,
+                          cx + p[b][0] * s, cy + p[b][1] * s, paint)
+                  }
+                  for (i in atoms.indices.sortedBy { p[it][2] }) {
+                      val a = atoms[i]
+                      paint.color = a.color
+                      canvas.drawCircle(cx + p[i][0] * s, cy + p[i][1] * s, a.r * s * 0.45f, paint)
+                      paint.color = Color.CYAN
+                      paint.textSize = 40f
+                      canvas.drawText(a.el, cx + p[i][0] * s - 12f, cy + p[i][1] * s - a.r * s * 0.5f - 10f, paint)
+                  }
+              }
+          }
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(MoleculeView(this))
+              }
+          }
+          EOF
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -15,7 +185,8 @@ jobs:
         with:
           gradle-version: 8.7
       - run: gradle assembleDebug
+        working-directory: proj
       - uses: actions/upload-artifact@v4
         with:
           name: app-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: proj/app/build/outputs/apk/debug/app-debug.apk
