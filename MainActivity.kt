@@ -5,53 +5,74 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Typeface
+import android.graphics.RadialGradient
+import android.graphics.Shader
 import android.os.Bundle
-import android.text.SpannableStringBuilder
-import android.text.Spanned
-import android.text.style.ForegroundColorSpan
-import android.text.style.RelativeSizeSpan
-import android.text.style.StyleSpan
+import android.text.InputType
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-const val UA = "Molecule3D-Android/1.0 (educational app)"
+private const val APP_TAG = "Molecule3D"
+private const val PUBCHEM_BASE = "https://pubchem.ncbi.nlm.nih.gov/rest/pug"
+private const val RCSB_BASE = "https://files.rcsb.org/download/"
 
-// ---------------------------------------------------------------- elements
+// -----------------------------------------------------------------------------
+// Chemical data
+// -----------------------------------------------------------------------------
 
-class El(val sym: String, val name: String, val num: Int, val mass: Double, val color: Int, val r: Float)
+private data class ElementInfo(
+    val symbol: String,
+    val name: String,
+    val atomicNumber: Int,
+    val atomicMass: Double,
+    val color: Int,
+    val covalentRadius: Float
+)
 
-object Elements {
-    private val table = HashMap<String, El>()
+private object PeriodicTable {
+    private val bySymbol = HashMap<String, ElementInfo>()
+    private val byNumber = HashMap<Int, ElementInfo>()
 
-    private fun add(sym: String, name: String, num: Int, mass: Double, hex: Int, r: Float) {
-        val col = Color.rgb((hex shr 16) and 255, (hex shr 8) and 255, hex and 255)
-        table[sym] = El(sym, name, num, mass, col, r)
+    private fun add(
+        symbol: String,
+        name: String,
+        number: Int,
+        mass: Double,
+        hex: Long,
+        radius: Float
+    ) {
+        val color = Color.rgb(
+            ((hex shr 16) and 0xFF).toInt(),
+            ((hex shr 8) and 0xFF).toInt(),
+            (hex and 0xFF).toInt()
+        )
+        val element = ElementInfo(symbol, name, number, mass, color, radius)
+        bySymbol[symbol] = element
+        byNumber[number] = element
     }
 
     init {
@@ -103,397 +124,382 @@ object Elements {
         add("U", "Uranium", 92, 238.03, 0x008FFF, 1.96f)
     }
 
-    fun get(sym: String): El = table[sym] ?: El(sym, sym, 0, 0.0, Color.rgb(255, 20, 147), 0.9f)
+    fun get(symbol: String): ElementInfo {
+        return bySymbol[symbol] ?: ElementInfo(
+            symbol, symbol, 0, 0.0, Color.rgb(255, 20, 147), 0.9f
+        )
+    }
+
+    fun get(atomicNumber: Int): ElementInfo {
+        return byNumber[atomicNumber] ?: get("C")
+    }
 }
 
-val AMINO: Map<String, String> = mapOf(
-    "ALA" to "Alanine", "ARG" to "Arginine", "ASN" to "Asparagine", "ASP" to "Aspartic acid",
-    "CYS" to "Cysteine", "GLN" to "Glutamine", "GLU" to "Glutamic acid", "GLY" to "Glycine",
-    "HIS" to "Histidine", "ILE" to "Isoleucine", "LEU" to "Leucine", "LYS" to "Lysine",
-    "MET" to "Methionine", "PHE" to "Phenylalanine", "PRO" to "Proline", "SER" to "Serine",
-    "THR" to "Threonine", "TRP" to "Tryptophan", "TYR" to "Tyrosine", "VAL" to "Valine",
-    "MSE" to "Selenomethionine"
+private data class Atom3D(
+    val element: ElementInfo,
+    val x: Float,
+    val y: Float,
+    val z: Float
 )
 
-// ---------------------------------------------------------------- model
+private data class Bond3D(val first: Int, val second: Int, val order: Int)
 
-class Atom(val el: El, val x: Float, val y: Float, val z: Float, val color: Int, val rad: Float)
-class Bond(val a: Int, val b: Int, val order: Int)
-class Residue(val name: String, val seq: Int, val chain: String)
-class Structure(
+private data class ResidueInfo(val name: String, val number: Int, val chain: String)
+
+private data class Molecule(
     val name: String,
-    val line1: String,
-    val line2: String,
-    val atoms: List<Atom>,
-    val bonds: List<Bond>,
-    val residues: List<Residue>,
-    val isProtein: Boolean
+    val formula: String,
+    val molarMass: Double,
+    val atoms: List<Atom3D>,
+    val bonds: List<Bond3D>,
+    val description: String,
+    val source: String = "Built-in molecule",
+    val residues: List<ResidueInfo> = emptyList(),
+    val isProtein: Boolean = false
 )
-class Loaded(val structure: Structure, val details: CharSequence)
 
-fun atom(sym: String, x: Double, y: Double, z: Double): Atom {
-    val e = Elements.get(sym)
-    return Atom(e, x.toFloat(), y.toFloat(), z.toFloat(), e.color, e.r)
+private fun makeAtom(symbol: String, x: Double, y: Double, z: Double): Atom3D {
+    return Atom3D(PeriodicTable.get(symbol), x.toFloat(), y.toFloat(), z.toFloat())
 }
 
-fun subDigits(s: String): String {
-    val sb = StringBuilder()
-    for (ch in s) {
-        if (ch in '0'..'9') sb.append((0x2080 + (ch - '0')).toChar()) else sb.append(ch)
-    }
-    return sb.toString()
-}
-
-fun formulaOf(atoms: List<Atom>): String {
+private fun hillFormula(atoms: List<Atom3D>): String {
     val counts = LinkedHashMap<String, Int>()
-    for (a in atoms) counts[a.el.sym] = (counts[a.el.sym] ?: 0) + 1
-    val hasC = counts.containsKey("C")
-    val keys = counts.keys.sortedWith(compareBy<String>(
-        { if (hasC && it == "C") 0 else if (hasC && it == "H") 1 else 2 },
-        { it }
-    ))
-    val sb = StringBuilder()
-    for (k in keys) {
-        sb.append(k)
-        val n = counts.getValue(k)
-        if (n > 1) sb.append(subDigits(n.toString()))
+    atoms.forEach { atom ->
+        val symbol = atom.element.symbol
+        counts[symbol] = (counts[symbol] ?: 0) + 1
     }
-    return sb.toString()
-}
-
-fun builtin(name: String, atoms: List<Atom>, bonds: List<Bond>): Structure {
-    var total = 0.0
-    for (a in atoms) total += a.el.mass
-    val mass = "Molar mass: " + String.format(Locale.US, "%.3f", total) + " g/mol"
-    return Structure(name, formulaOf(atoms), mass, atoms, bonds, emptyList(), false)
-}
-
-fun buildMolecules(): List<Structure> {
-    val water = builtin(
-        "Water",
-        listOf(atom("O", 0.0, 0.0, 0.0), atom("H", 0.76, 0.59, 0.0), atom("H", -0.76, 0.59, 0.0)),
-        listOf(Bond(0, 1, 1), Bond(0, 2, 1))
-    )
-    val co2 = builtin(
-        "Carbon dioxide",
-        listOf(atom("C", 0.0, 0.0, 0.0), atom("O", 1.16, 0.0, 0.0), atom("O", -1.16, 0.0, 0.0)),
-        listOf(Bond(0, 1, 2), Bond(0, 2, 2))
-    )
-    val methane = builtin(
-        "Methane",
-        listOf(
-            atom("C", 0.0, 0.0, 0.0),
-            atom("H", 0.63, 0.63, 0.63),
-            atom("H", -0.63, -0.63, 0.63),
-            atom("H", -0.63, 0.63, -0.63),
-            atom("H", 0.63, -0.63, -0.63)
-        ),
-        listOf(Bond(0, 1, 1), Bond(0, 2, 1), Bond(0, 3, 1), Bond(0, 4, 1))
-    )
-    val ethanol = builtin(
-        "Ethanol",
-        listOf(
-            atom("C", 0.878, 0.878, 0.878),
-            atom("C", 0.0, 0.0, 0.0),
-            atom("O", 0.826, -0.826, -0.826),
-            atom("H", -0.629, 0.629, -0.629),
-            atom("H", -0.629, -0.629, 0.629),
-            atom("H", 0.249, 1.507, 1.507),
-            atom("H", 1.507, 0.249, 1.507),
-            atom("H", 1.507, 1.507, 0.249),
-            atom("H", 1.380, -1.380, -0.272)
-        ),
-        listOf(
-            Bond(0, 1, 1), Bond(1, 2, 1), Bond(1, 3, 1), Bond(1, 4, 1),
-            Bond(0, 5, 1), Bond(0, 6, 1), Bond(0, 7, 1), Bond(2, 8, 1)
+    val hasCarbon = counts.containsKey("C")
+    val symbols = counts.keys.sortedWith(
+        compareBy<String>(
+            { if (hasCarbon && it == "C") 0 else if (hasCarbon && it == "H") 1 else 2 },
+            { it }
         )
     )
-    val ringAtoms = ArrayList<Atom>()
-    val ringBonds = ArrayList<Bond>()
-    for (k in 0 until 6) {
-        val ang = k * PI / 3.0
-        ringAtoms.add(atom("C", 1.39 * cos(ang), 1.39 * sin(ang), 0.0))
+    return buildString {
+        symbols.forEach { symbol ->
+            append(symbol)
+            val count = counts[symbol] ?: 0
+            if (count > 1) append(count)
+        }
     }
-    for (k in 0 until 6) {
-        val ang = k * PI / 3.0
-        ringAtoms.add(atom("H", 2.48 * cos(ang), 2.48 * sin(ang), 0.0))
-    }
-    for (k in 0 until 6) {
-        ringBonds.add(Bond(k, (k + 1) % 6, if (k % 2 == 0) 2 else 1))
-        ringBonds.add(Bond(k, 6 + k, 1))
-    }
-    val benzene = builtin("Benzene", ringAtoms, ringBonds)
-    return listOf(water, co2, methane, ethanol, benzene)
 }
 
-// ---------------------------------------------------------------- parsing
+private fun massOf(atoms: List<Atom3D>): Double = atoms.sumOf { it.element.atomicMass }
 
-fun parseSdf(text: String, name: String, line1: String, line2: String): Structure? {
-    val lines = text.split("\n")
-    if (lines.size < 5) return null
-    val counts = lines[3]
-    if (counts.length < 3) return null
-    val na = counts.substring(0, 3).trim().toIntOrNull() ?: return null
-    val nb = if (counts.length >= 6) (counts.substring(3, 6).trim().toIntOrNull() ?: 0) else 0
-    if (na <= 0 || lines.size < 4 + na + nb) return null
-    val atoms = ArrayList<Atom>()
-    for (i in 0 until na) {
-        val t = lines[4 + i].trim().split(Regex("\\s+"))
-        if (t.size < 4) return null
-        val x = t[0].toFloatOrNull() ?: return null
-        val y = t[1].toFloatOrNull() ?: return null
-        val z = t[2].toFloatOrNull() ?: return null
-        val el = Elements.get(t[3])
-        atoms.add(Atom(el, x, y, z, el.color, el.r))
-    }
-    val bonds = ArrayList<Bond>()
-    for (i in 0 until nb) {
-        val ln = lines[4 + na + i]
-        if (ln.length < 9) continue
-        val a = ln.substring(0, 3).trim().toIntOrNull() ?: continue
-        val b = ln.substring(3, 6).trim().toIntOrNull() ?: continue
-        val ty = ln.substring(6, 9).trim().toIntOrNull() ?: 1
-        if (a < 1 || b < 1 || a > na || b > na) continue
-        bonds.add(Bond(a - 1, b - 1, if (ty == 2 || ty == 3) ty else 1))
-    }
-    return Structure(name, line1, line2, atoms, bonds, emptyList(), false)
+private fun molecule(
+    name: String,
+    atoms: List<Atom3D>,
+    bonds: List<Bond3D>,
+    description: String
+): Molecule {
+    return Molecule(name, hillFormula(atoms), massOf(atoms), atoms, bonds, description)
 }
 
-fun parsePdb(reader: BufferedReader, id: String): Structure? {
-    val xs = ArrayList<Float>()
-    val ys = ArrayList<Float>()
-    val zs = ArrayList<Float>()
-    val residues = ArrayList<Residue>()
-    val title = StringBuilder()
-    while (true) {
-        val line = reader.readLine() ?: break
-        if (line.startsWith("TITLE")) {
-            if (line.length > 10) title.append(line.substring(10).trim()).append(' ')
-        } else if (line.startsWith("ENDMDL")) {
-            break
-        } else if (line.startsWith("ATOM") && line.length >= 54) {
-            if (line.substring(12, 16).trim() != "CA") continue
-            val alt = line[16]
-            if (alt != ' ' && alt != 'A') continue
+private fun createBuiltInMolecules(): List<Molecule> {
+    val water = molecule(
+        "Water",
+        listOf(
+            makeAtom("O", 0.0, 0.0, 0.0),
+            makeAtom("H", 0.76, 0.59, 0.0),
+            makeAtom("H", -0.76, 0.59, 0.0)
+        ),
+        listOf(Bond3D(0, 1, 1), Bond3D(0, 2, 1)),
+        "Water is a polar molecule made of two hydrogen atoms bonded to one oxygen atom."
+    )
+
+    val carbonDioxide = molecule(
+        "Carbon dioxide",
+        listOf(
+            makeAtom("C", 0.0, 0.0, 0.0),
+            makeAtom("O", 1.16, 0.0, 0.0),
+            makeAtom("O", -1.16, 0.0, 0.0)
+        ),
+        listOf(Bond3D(0, 1, 2), Bond3D(0, 2, 2)),
+        "Carbon dioxide is a linear molecule with two carbon–oxygen double bonds."
+    )
+
+    val methane = molecule(
+        "Methane",
+        listOf(
+            makeAtom("C", 0.0, 0.0, 0.0),
+            makeAtom("H", 0.63, 0.63, 0.63),
+            makeAtom("H", -0.63, -0.63, 0.63),
+            makeAtom("H", -0.63, 0.63, -0.63),
+            makeAtom("H", 0.63, -0.63, -0.63)
+        ),
+        listOf(
+            Bond3D(0, 1, 1), Bond3D(0, 2, 1),
+            Bond3D(0, 3, 1), Bond3D(0, 4, 1)
+        ),
+        "Methane is the simplest alkane. Its four C–H bonds form a tetrahedral arrangement."
+    )
+
+    val ethanol = molecule(
+        "Ethanol",
+        listOf(
+            makeAtom("C", 0.878, 0.878, 0.878),
+            makeAtom("C", 0.0, 0.0, 0.0),
+            makeAtom("O", 0.826, -0.826, -0.826),
+            makeAtom("H", -0.629, 0.629, -0.629),
+            makeAtom("H", -0.629, -0.629, 0.629),
+            makeAtom("H", 0.249, 1.507, 1.507),
+            makeAtom("H", 1.507, 0.249, 1.507),
+            makeAtom("H", 1.507, 1.507, 0.249),
+            makeAtom("H", 1.380, -1.380, -0.272)
+        ),
+        listOf(
+            Bond3D(0, 1, 1), Bond3D(1, 2, 1),
+            Bond3D(1, 3, 1), Bond3D(1, 4, 1),
+            Bond3D(0, 5, 1), Bond3D(0, 6, 1),
+            Bond3D(0, 7, 1), Bond3D(2, 8, 1)
+        ),
+        "Ethanol is an alcohol containing a hydroxyl (–OH) group."
+    )
+
+    val ammonia = molecule(
+        "Ammonia",
+        listOf(
+            makeAtom("N", 0.0, 0.0, 0.0),
+            makeAtom("H", 0.94, 0.0, -0.33),
+            makeAtom("H", -0.47, 0.81, -0.33),
+            makeAtom("H", -0.47, -0.81, -0.33)
+        ),
+        listOf(Bond3D(0, 1, 1), Bond3D(0, 2, 1), Bond3D(0, 3, 1)),
+        "Ammonia has a trigonal-pyramidal shape, with nitrogen at the centre."
+    )
+
+    val oxygen = molecule(
+        "Oxygen gas",
+        listOf(makeAtom("O", -0.60, 0.0, 0.0), makeAtom("O", 0.60, 0.0, 0.0)),
+        listOf(Bond3D(0, 1, 2)),
+        "An oxygen molecule contains two oxygen atoms joined by a double bond."
+    )
+
+    val nitrogen = molecule(
+        "Nitrogen gas",
+        listOf(makeAtom("N", -0.60, 0.0, 0.0), makeAtom("N", 0.60, 0.0, 0.0)),
+        listOf(Bond3D(0, 1, 3)),
+        "A nitrogen molecule contains two nitrogen atoms joined by a triple bond."
+    )
+
+    val benzeneAtoms = ArrayList<Atom3D>()
+    val benzeneBonds = ArrayList<Bond3D>()
+    for (index in 0 until 6) {
+        val angle = index * PI / 3.0
+        benzeneAtoms.add(makeAtom("C", 1.39 * cos(angle), 1.39 * sin(angle), 0.0))
+    }
+    for (index in 0 until 6) {
+        val angle = index * PI / 3.0
+        benzeneAtoms.add(makeAtom("H", 2.48 * cos(angle), 2.48 * sin(angle), 0.0))
+    }
+    for (index in 0 until 6) {
+        benzeneBonds.add(Bond3D(index, (index + 1) % 6, if (index % 2 == 0) 2 else 1))
+        benzeneBonds.add(Bond3D(index, 6 + index, 1))
+    }
+    val benzene = molecule(
+        "Benzene", benzeneAtoms, benzeneBonds,
+        "Benzene is a planar aromatic ring with six carbon atoms and six hydrogen atoms."
+    )
+
+    return listOf(water, carbonDioxide, methane, ethanol, ammonia, oxygen, nitrogen, benzene)
+}
+
+// -----------------------------------------------------------------------------
+// Network helpers: PubChem compound search and RCSB PDB protein search
+// -----------------------------------------------------------------------------
+
+private object ChemistryNetwork {
+    private fun encode(value: String): String =
+        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+    private fun getText(address: String): String {
+        val connection = (URL(address).openConnection() as HttpURLConnection)
+        try {
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 15000
+            connection.readTimeout = 25000
+            connection.setRequestProperty("User-Agent", "Molecule3D-Android/1.0")
+            connection.setRequestProperty("Accept", "application/json,text/plain,*/*")
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            if (code !in 200..299) {
+                throw IllegalStateException("Server returned HTTP $code")
+            }
+            return text
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    fun searchCompound(query: String): Molecule {
+        val encoded = encode(query.trim())
+        val address3d = "$PUBCHEM_BASE/compound/name/$encoded/record/JSON?record_type=3d"
+        val jsonText = try {
+            getText(address3d)
+        } catch (_: Exception) {
+            val address2d = "$PUBCHEM_BASE/compound/name/$encoded/record/JSON"
+            getText(address2d)
+        }
+        val root = JSONObject(jsonText)
+        val compounds = root.optJSONArray("PC_Compounds")
+            ?: throw IllegalStateException("No compound record was returned for '$query'.")
+        if (compounds.length() == 0) {
+            throw IllegalStateException("No compound was found for '$query'.")
+        }
+        val compound = compounds.getJSONObject(0)
+        val atomsObject = compound.getJSONObject("atoms")
+        val elements = atomsObject.getJSONArray("element")
+        val coordinateData = compound.optJSONArray("coords")
+            ?: throw IllegalStateException("PubChem returned no 3D coordinates for this compound.")
+
+        var xValues: JSONArray? = null
+        var yValues: JSONArray? = null
+        var zValues: JSONArray? = null
+        for (coordinateIndex in 0 until coordinateData.length()) {
+            val coordinate = coordinateData.optJSONObject(coordinateIndex) ?: continue
+            val conformers = coordinate.optJSONArray("conformers") ?: continue
+            if (conformers.length() == 0) continue
+            val conformer = conformers.optJSONObject(0) ?: continue
+            val x = conformer.optJSONArray("x")
+            val y = conformer.optJSONArray("y")
+            val z = conformer.optJSONArray("z")
+            if (x != null && y != null && z != null) {
+                xValues = x
+                yValues = y
+                zValues = z
+                break
+            }
+        }
+        if (xValues == null || yValues == null || zValues == null) {
+            throw IllegalStateException("A 3D structure is not available for '$query' in PubChem.")
+        }
+
+        val atomCount = min(elements.length(), min(xValues.length(), min(yValues.length(), zValues.length())))
+        if (atomCount == 0) throw IllegalStateException("The compound has no readable atoms.")
+        if (atomCount > 1500) throw IllegalStateException("This molecule is too large for the mobile 3D viewer.")
+
+        val atoms = ArrayList<Atom3D>(atomCount)
+        for (index in 0 until atomCount) {
+            val atomicNumber = elements.optInt(index, 6)
+            atoms.add(
+                Atom3D(
+                    PeriodicTable.get(atomicNumber),
+                    xValues.optDouble(index, 0.0).toFloat(),
+                    yValues.optDouble(index, 0.0).toFloat(),
+                    zValues.optDouble(index, 0.0).toFloat()
+                )
+            )
+        }
+
+        val bonds = ArrayList<Bond3D>()
+        val bondsObject = compound.optJSONObject("bonds")
+        if (bondsObject != null) {
+            val firstArray = bondsObject.optJSONArray("aid1")
+            val secondArray = bondsObject.optJSONArray("aid2")
+            val orderArray = bondsObject.optJSONArray("order")
+            if (firstArray != null && secondArray != null) {
+                val count = min(firstArray.length(), secondArray.length())
+                for (index in 0 until count) {
+                    val first = firstArray.optInt(index, 0) - 1
+                    val second = secondArray.optInt(index, 0) - 1
+                    val order = orderArray?.optInt(index, 1) ?: 1
+                    if (first in atoms.indices && second in atoms.indices && first != second) {
+                        bonds.add(Bond3D(first, second, order.coerceIn(1, 3)))
+                    }
+                }
+            }
+        }
+
+        val name = getCompoundProperty(query, "IUPACName") ?: query.trim()
+        val formula = getCompoundProperty(query, "MolecularFormula") ?: hillFormula(atoms)
+        val massText = getCompoundProperty(query, "MolecularWeight")
+        val mass = massText?.toDoubleOrNull() ?: massOf(atoms)
+        val safeName = if (name.length > 90) query.trim() else name
+        return Molecule(
+            safeName,
+            formula,
+            mass,
+            atoms,
+            bonds,
+            "3D structure retrieved from PubChem. Rotate the model and tap atoms to inspect their element details.",
+            "PubChem"
+        )
+    }
+
+    private fun getCompoundProperty(query: String, property: String): String? {
+        return try {
+            val encoded = encode(query.trim())
+            val address = "$PUBCHEM_BASE/compound/name/$encoded/property/$property/JSON"
+            val root = JSONObject(getText(address))
+            val properties = root.getJSONObject("PropertyTable").getJSONArray("Properties")
+            if (properties.length() == 0) null else properties.getJSONObject(0).optString(property).takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun searchProtein(rawId: String): Molecule {
+        val id = rawId.trim().uppercase(Locale.US)
+        if (!id.matches(Regex("[A-Z0-9]{4}"))) {
+            throw IllegalArgumentException("Enter a four-character PDB ID, for example PDB:1CRN.")
+        }
+        val pdbText = getText("$RCSB_BASE$id.pdb")
+        val atoms = ArrayList<Atom3D>()
+        val residues = ArrayList<ResidueInfo>()
+        val bonds = ArrayList<Bond3D>()
+        val previousByChain = HashMap<String, Int>()
+        val previousCoords = HashMap<String, FloatArray>()
+
+        for (line in pdbText.lineSequence()) {
+            if (!line.startsWith("ATOM  ") || line.length < 54) continue
+            val atomName = line.substring(12, 16).trim()
+            if (atomName != "CA") continue
+            val alternate = line.getOrNull(16) ?: ' '
+            if (alternate != ' ' && alternate != 'A') continue
+            val residueName = line.substring(17, 20).trim()
+            val chain = line.substring(21, 22).trim().ifEmpty { "A" }
+            val residueNumber = line.substring(22, 26).trim().toIntOrNull() ?: continue
             val x = line.substring(30, 38).trim().toFloatOrNull() ?: continue
             val y = line.substring(38, 46).trim().toFloatOrNull() ?: continue
             val z = line.substring(46, 54).trim().toFloatOrNull() ?: continue
-            val resName = line.substring(17, 20).trim()
-            val chain = line.substring(21, 22).trim()
-            val seq = line.substring(22, 26).trim().toIntOrNull() ?: 0
-            xs.add(x)
-            ys.add(y)
-            zs.add(z)
-            residues.add(Residue(resName, seq, chain))
-            if (xs.size >= 9000) break
-        }
-    }
-    val n = xs.size
-    if (n < 10) return null
-    val ca = Elements.get("C")
-    val atoms = ArrayList<Atom>()
-    for (i in 0 until n) {
-        val hue = 240f * (1f - i.toFloat() / max(n - 1, 1).toFloat())
-        val col = Color.HSVToColor(floatArrayOf(hue, 0.85f, 1f))
-        atoms.add(Atom(ca, xs[i], ys[i], zs[i], col, 1.6f))
-    }
-    val bonds = ArrayList<Bond>()
-    val chains = HashSet<String>()
-    chains.add(residues[0].chain)
-    for (i in 1 until n) {
-        chains.add(residues[i].chain)
-        if (residues[i].chain == residues[i - 1].chain) {
-            val dx = xs[i] - xs[i - 1]
-            val dy = ys[i] - ys[i - 1]
-            val dz = zs[i] - zs[i - 1]
-            if (sqrt(dx * dx + dy * dy + dz * dz) < 4.6f) bonds.add(Bond(i - 1, i, 1))
-        }
-    }
-    val line1 = n.toString() + " residues, " + chains.size + " chain(s)"
-    return Structure("PDB " + id, line1, title.toString().trim(), atoms, bonds, residues, true)
-}
 
-// ---------------------------------------------------------------- network
-
-object Net {
-    fun get(url: String): String? {
-        var conn: HttpURLConnection? = null
-        try {
-            if (url.contains("pubchem")) Thread.sleep(220)
-            conn = URL(url).openConnection() as HttpURLConnection
-            conn.connectTimeout = 15000
-            conn.readTimeout = 30000
-            conn.setRequestProperty("User-Agent", UA)
-            if (conn.responseCode != 200) return null
-            return conn.inputStream.bufferedReader().use { it.readText() }
-        } catch (e: Exception) {
-            return null
-        } finally {
-            conn?.disconnect()
-        }
-    }
-
-    fun enc(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
-}
-
-// ---------------------------------------------------------------- wikipedia
-
-class Wiki(val title: String, val intro: String, val sections: List<Pair<String, String>>)
-
-val WHERE_KEYS = listOf(
-    "occurrence", "natural", "distribution", "found", "source", "abundance",
-    "habitat", "biosynthesis", "production", "synthesis", "manufactur"
-)
-val USE_KEYS = listOf(
-    "use", "application", "medic", "biological", "function", "role", "pharmac",
-    "mechanism", "metabolism", "effect", "physiolog", "action"
-)
-val SAFETY_KEYS = listOf("safety", "toxic", "hazard", "health", "side effect", "adverse", "risk")
-val SKIP_KEYS = listOf("reference", "see also", "external link", "further reading", "notes", "bibliography", "citation")
-val WHERE_WORDS = listOf(
-    "found", "occurs", "naturally", "produced by", "present in", "derived from",
-    "obtained from", "native to", "abundant"
-)
-
-fun loadWiki(query: String): Wiki? {
-    try {
-        val s = Net.get(
-            "https://en.wikipedia.org/w/api.php?action=query&list=search&srlimit=1&format=json&srsearch=" +
-                Net.enc(query)
-        ) ?: return null
-        val hits = JSONObject(s).getJSONObject("query").getJSONArray("search")
-        if (hits.length() == 0) return null
-        val title = hits.getJSONObject(0).getString("title")
-        val t = Net.get(
-            "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&redirects=1&format=json&titles=" +
-                Net.enc(title)
-        ) ?: return null
-        val pages = JSONObject(t).getJSONObject("query").getJSONObject("pages")
-        val key = pages.keys().next()
-        val text = pages.getJSONObject(key).optString("extract", "")
-        if (text.isBlank()) return null
-        return parseWiki(title, text)
-    } catch (e: Exception) {
-        return null
-    }
-}
-
-fun parseWiki(title: String, text: String): Wiki {
-    val intro = StringBuilder()
-    val secs = ArrayList<Pair<String, String>>()
-    var curHead: String? = null
-    val cur = StringBuilder()
-    for (raw in text.split("\n")) {
-        val line = raw.trim()
-        if (line.startsWith("==")) {
-            val h = curHead
-            if (h != null) secs.add(Pair(h, cur.toString().trim())) else intro.append(cur.toString())
-            cur.setLength(0)
-            curHead = line.trim('=', ' ')
-        } else {
-            cur.append(raw).append('\n')
-        }
-    }
-    val h = curHead
-    if (h != null) secs.add(Pair(h, cur.toString().trim())) else intro.append(cur.toString())
-    return Wiki(title, intro.toString().trim(), secs)
-}
-
-fun clip(s: String, n: Int): String {
-    val t = s.replace(Regex("\n{3,}"), "\n\n").trim()
-    if (t.length <= n) return t
-    val cut = t.lastIndexOf(". ", n)
-    if (cut >= n / 2) return t.substring(0, cut + 1)
-    val sp = t.lastIndexOf(' ', n)
-    return t.substring(0, if (sp > 0) sp else n) + "..."
-}
-
-// ---------------------------------------------------------------- details text
-
-object Compose {
-    fun title(sb: SpannableStringBuilder, text: String) {
-        val start = sb.length
-        sb.append(text)
-        sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        sb.setSpan(RelativeSizeSpan(1.35f), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        sb.setSpan(ForegroundColorSpan(Color.WHITE), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        sb.append("\n")
-    }
-
-    fun heading(sb: SpannableStringBuilder, text: String) {
-        sb.append("\n")
-        val start = sb.length
-        sb.append(text)
-        sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        sb.setSpan(ForegroundColorSpan(Color.CYAN), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        sb.append("\n")
-    }
-
-    fun sub(sb: SpannableStringBuilder, text: String) {
-        val start = sb.length
-        sb.append(text)
-        sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        sb.setSpan(ForegroundColorSpan(Color.WHITE), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        sb.append("\n")
-    }
-
-    fun line(sb: SpannableStringBuilder, label: String, value: String) {
-        if (value.isEmpty()) return
-        val start = sb.length
-        sb.append(label + ": ")
-        sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        sb.setSpan(ForegroundColorSpan(Color.WHITE), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        sb.append(value + "\n")
-    }
-
-    fun wiki(sb: SpannableStringBuilder, w: Wiki?) {
-        if (w == null) return
-        val where = ArrayList<Pair<String, String>>()
-        val uses = ArrayList<Pair<String, String>>()
-        val safety = ArrayList<Pair<String, String>>()
-        for (s in w.sections) {
-            val h = s.first.lowercase()
-            if (s.second.length < 40) continue
-            if (SKIP_KEYS.any { h.contains(it) }) continue
-            if (SAFETY_KEYS.any { h.contains(it) }) {
-                if (safety.size < 2) safety.add(s)
-            } else if (WHERE_KEYS.any { h.contains(it) }) {
-                if (where.size < 3) where.add(s)
-            } else if (USE_KEYS.any { h.contains(it) }) {
-                if (uses.size < 3) uses.add(s)
+            val index = atoms.size
+            if (previousByChain.containsKey(chain)) {
+                val previousIndex = previousByChain[chain] ?: -1
+                val previous = previousCoords[chain]
+                if (previous != null && previousIndex >= 0) {
+                    val dx = x - previous[0]
+                    val dy = y - previous[1]
+                    val dz = z - previous[2]
+                    if (sqrt(dx * dx + dy * dy + dz * dz) < 4.6f) {
+                        bonds.add(Bond3D(previousIndex, index, 1))
+                    }
+                }
             }
+            atoms.add(Atom3D(PeriodicTable.get("C"), x, y, z))
+            residues.add(ResidueInfo(residueName, residueNumber, chain))
+            previousByChain[chain] = index
+            previousCoords[chain] = floatArrayOf(x, y, z)
+            if (atoms.size >= 1800) break
         }
-
-        heading(sb, "ABOUT (Wikipedia: " + w.title + ")")
-        sb.append(clip(w.intro, 1400) + "\n")
-
-        heading(sb, "WHERE IT IS FOUND")
-        if (where.isNotEmpty()) {
-            for (s in where) {
-                sub(sb, s.first)
-                sb.append(clip(s.second, 1000) + "\n")
-            }
-        } else {
-            val sentences = w.intro.split(". ")
-            val hits = sentences.filter { sen -> WHERE_WORDS.any { sen.contains(it, ignoreCase = true) } }
-            if (hits.isNotEmpty()) {
-                sb.append(hits.take(3).joinToString(". ").trim() + (if (hits.size > 0) "." else "") + "\n")
-            } else {
-                sb.append("No dedicated section about natural occurrence was found for this entry.\n")
-            }
+        if (atoms.size < 2) {
+            throw IllegalStateException("No protein backbone atoms were found for PDB ID $id.")
         }
+        val chains = residues.map { it.chain }.distinct().size
+        val formula = "Protein backbone (${atoms.size} Cα points)"
+        return Molecule(
+            "PDB $id",
+            formula,
+            0.0,
+            atoms,
+            bonds,
+            "Protein backbone view using alpha-carbon (Cα) positions. This is a simplified trace, not an all-atom protein model.",
+            "RCSB Protein Data Bank",
+            residues,
+            true
+        ).copy(description = "Protein backbone view with ${atoms.size} alpha-carbon positions across $chains chain(s). This is a simplified trace, not an all-atom protein model.")
+    }
+}
 
-        heading(sb, "WHAT IT DOES AND HOW IT IS USED")
-        if (uses.isNotEmpty()) {
-            for (s in uses) {
-                sub(sb, s.first)
-                sb.append(clip(s.second, 1000) + "\n")
-            }
-        } else {
-            sb.append("See the overview above. No dedicated uses section was found for this entry.\n")
-        }
-
-        if (safety.isNotEmpty()) {
-            heading(sb, "SAFETY AND HEALTH")
-            for (s in safety) {
-                sub(sb, s.first
+// -------------------------
