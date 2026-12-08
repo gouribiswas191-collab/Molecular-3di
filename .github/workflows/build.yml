@@ -81,7 +81,7 @@ jobs:
           </manifest>
           EOF
           mkdir -p app/src/main/java/com/molecule3d
-          cp ../MainActivity.kt app/src/main/java/com/molecule3d/MainActivity.kt
+          cp ../*.kt app/src/main/java/com/molecule3d/
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
